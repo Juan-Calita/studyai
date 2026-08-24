@@ -1489,12 +1489,41 @@ let pendingDownloadUrl = null;
 let processingInterval = null;
 let processingSmooth = null;
 let processingTimer = null;
+let processingPollBusy = false;
+let sessaoPollBusy = false;
 let processingStartedAt = null;
 let lastKnownProgress = 0;
-const MAX_FILE_MB = 400;
+let MAX_FILE_MB = 500;
+let SUPPORTED_AUDIO_EXTENSIONS = ['.aac', '.flac', '.m4a', '.mp3', '.mp4', '.mpeg', '.ogg', '.opus', '.wav', '.webm'];
 const HISTORY_KEY = 'anamnes_recent_history_v2';
 const ONBOARDING_KEY = 'anamnes_onboarding_seen_v1';
 const CONTINUE_KEY = 'anamnes_continue_lesson_v1';
+
+
+async function loadRuntimeConfig() {
+  try {
+    const response = await fetch(API + '/api/config');
+    if (!response.ok) return;
+    const config = await response.json();
+    if (Number.isFinite(config.max_upload_mb)) MAX_FILE_MB = config.max_upload_mb;
+    if (Array.isArray(config.audio_extensions) && config.audio_extensions.length) {
+      SUPPORTED_AUDIO_EXTENSIONS = config.audio_extensions;
+    }
+    const input = document.getElementById('file-input');
+    if (input) input.accept = 'audio/*,' + SUPPORTED_AUDIO_EXTENSIONS.join(',');
+  } catch (_) {}
+}
+
+async function apiErrorMessage(response, fallback) {
+  try {
+    const body = await response.json();
+    return body.detail || body.message || fallback;
+  } catch (_) {
+    return fallback;
+  }
+}
+
+loadRuntimeConfig();
 
 
 
@@ -1793,6 +1822,7 @@ function resetProcessing() {
   if (processingTimer) clearInterval(processingTimer);
   if (sessaoInterval) { clearInterval(sessaoInterval); sessaoInterval = null; }
   processingInterval = null; processingSmooth = null; processingTimer = null;
+  processingPollBusy = false; sessaoPollBusy = false;
   processingStartedAt = null; lastKnownProgress = 0;
 }
 
@@ -1830,9 +1860,10 @@ async function handleUpload(e) {
   const file = e.target.files[0];
   if (!file) return;
 
-  const isAudio = file.type.startsWith('audio/') || /\.(mp3|m4a|wav|ogg|aac)$/i.test(file.name);
+  const extension = '.' + (file.name.split('.').pop() || '').toLowerCase();
+  const isAudio = file.type.startsWith('audio/') || SUPPORTED_AUDIO_EXTENSIONS.includes(extension);
   if (!isAudio) {
-    showError('Formato inválido. Envie um arquivo de áudio em MP3, M4A, WAV, OGG ou AAC.');
+    showError('Formato inválido. Formatos aceitos: ' + SUPPORTED_AUDIO_EXTENSIONS.join(', ') + '.');
     return;
   }
   if ((file.size / (1024 * 1024)) > MAX_FILE_MB) {
@@ -1857,7 +1888,7 @@ async function handleUpload(e) {
     form.append('titulo', file.name.replace(/\.[^.]+$/, ''));
     form.append('audio', file);
     const res = await fetch(API + '/api/aulas', { method: 'POST', body: form });
-    if (!res.ok) throw new Error('Não foi possível enviar o arquivo. Tente novamente.');
+    if (!res.ok) throw new Error(await apiErrorMessage(res, 'Não foi possível enviar o arquivo. Tente novamente.'));
     const data = await res.json();
     pollStatus(data.aula_id);
   } catch (err) {
@@ -1904,8 +1935,10 @@ function pollStatus(id) {
   }, 850);
 
   processingInterval = setInterval(async () => {
+    if (processingPollBusy) return;
+    processingPollBusy = true;
     try {
-      const res = await fetch(API + '/api/aulas/' + id);
+      const res = await fetch(API + '/api/aulas/' + id + '/status', { cache: 'no-store' });
       if (!res.ok) throw new Error('Falha ao consultar o processamento.');
       const data = await res.json();
 
@@ -1922,10 +1955,13 @@ function pollStatus(id) {
       }
 
       if (data.status === 'pronto') {
+        const detailRes = await fetch(API + '/api/aulas/' + id, { cache: 'no-store' });
+        if (!detailRes.ok) throw new Error('Falha ao carregar o material concluído.');
+        const details = await detailRes.json();
         resetProcessing();
         renderStages(4, 100);
         setProcessingState({ progress: 100, stageName: 'Concluído', badge: 'pronto', hint: 'Tudo certo. O material já pode ser revisado e exportado.', health: 'Concluído' });
-        aulaData = data;
+        aulaData = details;
         setTimeout(() => renderResult(), 420);
       } else if (data.status === 'erro') {
         resetProcessing();
@@ -1933,8 +1969,10 @@ function pollStatus(id) {
       }
     } catch (_) {
       document.getElementById('metric-health').textContent = 'Reconectando';
+    } finally {
+      processingPollBusy = false;
     }
-  }, 2000);
+  }, 2500);
 }
 
 function showError(msg) {
@@ -2285,7 +2323,7 @@ function removerParte(id) {
 function selecionarArquivoParte(id) {
   const inp = document.createElement('input');
   inp.type = 'file';
-  inp.accept = 'audio/*';
+  inp.accept = 'audio/*,' + SUPPORTED_AUDIO_EXTENSIONS.join(',');
   inp.onchange = (e) => {
     const file = e.target.files[0];
     if (!file) return;
@@ -2408,8 +2446,10 @@ function iniciarPollSessao(sessaoId, titulo, totalPartes) {
   }, 1000);
 
   sessaoInterval = setInterval(async () => {
+    if (sessaoPollBusy) return;
+    sessaoPollBusy = true;
     try {
-      const res = await fetch(API + '/api/sessoes/' + sessaoId);
+      const res = await fetch(API + '/api/sessoes/' + sessaoId + '/status', { cache: 'no-store' });
       if (!res.ok) return;
       const data = await res.json();
 
@@ -2426,18 +2466,21 @@ function iniciarPollSessao(sessaoId, titulo, totalPartes) {
       const statusLabel = { processando: 'Transcrevendo partes', transcrevendo: 'Transcrevendo', compilando: 'Compilando aula completa', gerando_resumo: 'Gerando resumo unificado', gerando_flashcards: 'Gerando flashcards', gerando_arquivos: 'Gerando arquivos', pronto: 'Concluído', aguardando: 'Aguardando', erro: 'Erro' };
 
       if (data.status === 'pronto') {
+        const detailRes = await fetch(API + '/api/sessoes/' + sessaoId, { cache: 'no-store' });
+        if (!detailRes.ok) throw new Error('Falha ao carregar a sessão concluída.');
+        const details = await detailRes.json();
         clearInterval(sessaoInterval);
         sessaoInterval = null;
         resetProcessing();
         renderStages(4, 100);
         setProcessingState({ progress: 100, stageName: 'Concluído', badge: 'pronto', hint: 'Aula compilada com sucesso! PDF e deck Anki prontos.', health: 'Concluído' });
         aulaData = {
-          titulo: data.titulo,
-          resumo: data.resumo,
-          transcricao: data.transcricao,
-          flashcards: data.flashcards || [],
-          pdf_url: data.pdf_url,
-          anki_url: data.anki_url,
+          titulo: details.titulo,
+          resumo: details.resumo,
+          transcricao: details.transcricao,
+          flashcards: details.flashcards || [],
+          pdf_url: details.pdf_url,
+          anki_url: details.anki_url,
         };
         setTimeout(() => {
           partesMode = false;
@@ -2462,6 +2505,8 @@ function iniciarPollSessao(sessaoId, titulo, totalPartes) {
       }
     } catch (_) {
       document.getElementById('metric-health').textContent = 'Reconectando';
+    } finally {
+      sessaoPollBusy = false;
     }
   }, 2500);
 }

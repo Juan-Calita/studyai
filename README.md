@@ -54,6 +54,11 @@ Acesse `http://localhost:8000`.
 - Jobs duplicados são bloqueados no mesmo processo.
 - Jobs interrompidos por restart são reenfileirados no startup.
 - SQLite usa WAL e `busy_timeout` para sessões com partes paralelas.
+- O polling usa respostas leves e carrega textos/flashcards apenas na conclusão.
+- Respostas grandes da API e o frontend são comprimidos automaticamente com gzip.
+- Índices cobrem consultas de status, cache, sessões e limpeza periódica.
+- Embeddings em lote usam uma única chamada ao Gemini.
+- Partes inválidas ou duplicadas são rejeitadas antes da gravação do arquivo.
 - Erros dos dois provedores são preservados no campo `erro` da aula.
 
 ## Limitações conhecidas

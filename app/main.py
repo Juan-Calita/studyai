@@ -6,8 +6,9 @@ import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -18,13 +19,20 @@ from app.jobs import snapshot as jobs_snapshot
 from app.jobs import submit_aula, submit_sessao
 
 
+_cleanup_stop = threading.Event()
+_cleanup_thread: threading.Thread | None = None
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_db()
     _recuperar_jobs_interrompidos()
     _agendar_limpeza_audios()
-    yield
-    shutdown_jobs()
+    try:
+        yield
+    finally:
+        _parar_limpeza_audios()
+        shutdown_jobs()
 
 
 app = FastAPI(title="StudyAI", lifespan=lifespan)
@@ -36,6 +44,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=5)
 
 app.mount("/static", StaticFiles(directory="app/static"), name="static")
 
@@ -97,18 +106,69 @@ def _recuperar_jobs_interrompidos():
 
 
 def _agendar_limpeza_audios():
-    """Agenda limpeza periodica de arquivos antigos."""
-    import time
+    """Inicia uma única rotina de limpeza, encerrada junto com a aplicação."""
+    global _cleanup_thread
+    if _cleanup_thread is not None and _cleanup_thread.is_alive():
+        return
+    _cleanup_stop.clear()
 
     def _loop():
-        while True:
-            time.sleep(6 * 3600)
-            _limpar_audios_antigos()
-            _limpar_pdfs_anki_antigos()
+        while not _cleanup_stop.is_set():
+            try:
+                _limpar_audios_antigos()
+                _limpar_pdfs_anki_antigos()
+            except Exception as exc:
+                print(f"[Limpeza] Ciclo falhou: {exc}")
+            if _cleanup_stop.wait(6 * 3600):
+                break
 
-    t = threading.Thread(target=_loop, daemon=True)
-    t.start()
+    _cleanup_thread = threading.Thread(
+        target=_loop,
+        daemon=True,
+        name="studyai-cleanup",
+    )
+    _cleanup_thread.start()
 
+
+def _parar_limpeza_audios():
+    global _cleanup_thread
+    _cleanup_stop.set()
+    if _cleanup_thread is not None:
+        _cleanup_thread.join(timeout=2)
+    _cleanup_thread = None
+
+
+def _validar_parte_sessao(sessao_id: int | None, numero_parte: int) -> None:
+    """Valida a posição antes de receber e gravar um arquivo potencialmente grande."""
+    if sessao_id is None:
+        return
+
+    conn = get_conn()
+    try:
+        sessao = conn.execute(
+            "SELECT total_partes, status FROM sessoes WHERE id=?",
+            (sessao_id,),
+        ).fetchone()
+        if not sessao:
+            raise HTTPException(404, detail="Sessão não encontrada.")
+        if sessao["status"] == "pronto":
+            raise HTTPException(409, detail="Esta sessão já foi concluída.")
+        if numero_parte < 1 or numero_parte > sessao["total_partes"]:
+            raise HTTPException(
+                400,
+                detail=f"numero_parte deve estar entre 1 e {sessao['total_partes']}.",
+            )
+        existente = conn.execute(
+            "SELECT id FROM aulas WHERE sessao_id=? AND numero_parte=? LIMIT 1",
+            (sessao_id, numero_parte),
+        ).fetchone()
+        if existente:
+            raise HTTPException(
+                409,
+                detail=f"A parte {numero_parte} já foi enviada para esta sessão.",
+            )
+    finally:
+        conn.close()
 
 def _limpar_audios_antigos():
     """Apaga arquivos de audio com mais de 7 dias, mantendo transcricao no banco."""
@@ -117,6 +177,7 @@ def _limpar_audios_antigos():
         antigas = conn.execute(
             """SELECT id, audio_path FROM aulas
                WHERE audio_path IS NOT NULL
+               AND status='pronto'
                AND criado_em < datetime('now', '-7 days')"""
         ).fetchall()
         removidos = 0
@@ -142,7 +203,8 @@ def _limpar_pdfs_anki_antigos():
     try:
         antigas = conn.execute(
             """SELECT id, pdf_path, anki_path FROM aulas
-               WHERE criado_em < datetime('now', '-30 days')
+               WHERE status='pronto'
+               AND criado_em < datetime('now', '-30 days')
                AND (pdf_path IS NOT NULL OR anki_path IS NOT NULL)"""
         ).fetchall()
         removidos = 0
@@ -163,7 +225,8 @@ def _limpar_pdfs_anki_antigos():
         # Faz o mesmo para sessoes
         antigas_s = conn.execute(
             """SELECT id, pdf_path, anki_path FROM sessoes
-               WHERE criado_em < datetime('now', '-30 days')
+               WHERE status='pronto'
+               AND criado_em < datetime('now', '-30 days')
                AND (pdf_path IS NOT NULL OR anki_path IS NOT NULL)"""
         ).fetchall()
         for row in antigas_s:
@@ -203,6 +266,8 @@ def upload_aula(
     if not titulo:
         raise HTTPException(400, detail="Informe um título para a aula.")
 
+    _validar_parte_sessao(sessao_id, numero_parte)
+
     ext = Path(audio.filename or "").suffix.lower()
     if ext not in SUPPORTED_AUDIO_EXTENSIONS:
         formatos = ", ".join(sorted(SUPPORTED_AUDIO_EXTENSIONS))
@@ -232,14 +297,6 @@ def upload_aula(
 
     conn = get_conn()
     try:
-        if sessao_id is not None:
-            sessao = conn.execute(
-                "SELECT id FROM sessoes WHERE id=?", (sessao_id,)
-            ).fetchone()
-            if not sessao:
-                Path(audio_path).unlink(missing_ok=True)
-                raise HTTPException(404, detail="Sessão não encontrada.")
-
         # Cache: se já existe transcrição para este áudio, reutiliza.
         cached = conn.execute(
             """SELECT id FROM aulas
@@ -335,15 +392,59 @@ def get_sessao(sessao_id: int):
     }
 
 
+@app.get("/api/sessoes/{sessao_id}/status")
+def get_sessao_status(sessao_id: int):
+    """Payload enxuto para polling; não repete textos e flashcards pesados."""
+    conn = get_conn()
+    try:
+        sessao = conn.execute(
+            """SELECT id, titulo, total_partes, partes_prontas, status, erro
+               FROM sessoes WHERE id=?""",
+            (sessao_id,),
+        ).fetchone()
+        if not sessao:
+            raise HTTPException(404)
+        partes = conn.execute(
+            """SELECT id, numero_parte, status, erro
+               FROM aulas WHERE sessao_id=? ORDER BY numero_parte ASC""",
+            (sessao_id,),
+        ).fetchall()
+        return {
+            "id": sessao["id"],
+            "titulo": sessao["titulo"],
+            "total_partes": sessao["total_partes"],
+            "partes_prontas": sessao["partes_prontas"],
+            "status": sessao["status"],
+            "erro": sessao["erro"],
+            "partes": [dict(parte) for parte in partes],
+        }
+    finally:
+        conn.close()
+
+
 @app.post("/api/sessoes/{sessao_id}/compilar")
 def compilar_sessao_manual(sessao_id: int):
     conn = get_conn()
-    sessao = conn.execute("SELECT * FROM sessoes WHERE id=?", (sessao_id,)).fetchone()
-    conn.close()
+    try:
+        sessao = conn.execute(
+            "SELECT * FROM sessoes WHERE id=?", (sessao_id,)
+        ).fetchone()
+        prontas = conn.execute(
+            """SELECT COUNT(*) FROM aulas
+               WHERE sessao_id=? AND status='pronto'""",
+            (sessao_id,),
+        ).fetchone()[0] if sessao else 0
+    finally:
+        conn.close()
     if not sessao:
         raise HTTPException(404)
     if sessao["status"] in ("compilando", "gerando_resumo", "gerando_arquivos", "pronto"):
         return {"message": "Compilação já em andamento ou concluída", "status": sessao["status"]}
+    if prontas < sessao["total_partes"]:
+        raise HTTPException(
+            409,
+            detail=f"Aguardando partes: {prontas}/{sessao['total_partes']} prontas.",
+        )
     submit_sessao(sessao_id)
     return {"message": "Compilação iniciada", "status": "compilando"}
 
@@ -353,7 +454,7 @@ def download_sessao_pdf(sessao_id: int):
     conn = get_conn()
     row = conn.execute("SELECT titulo, pdf_path FROM sessoes WHERE id=?", (sessao_id,)).fetchone()
     conn.close()
-    if not row or not row["pdf_path"]:
+    if not row or not row["pdf_path"] or not Path(row["pdf_path"]).is_file():
         raise HTTPException(404)
     filename = _safe_filename(row["titulo"], "pdf")
     return _force_download_response(row["pdf_path"], filename, "application/pdf")
@@ -364,7 +465,7 @@ def download_sessao_anki(sessao_id: int):
     conn = get_conn()
     row = conn.execute("SELECT titulo, anki_path FROM sessoes WHERE id=?", (sessao_id,)).fetchone()
     conn.close()
-    if not row or not row["anki_path"]:
+    if not row or not row["anki_path"] or not Path(row["anki_path"]).is_file():
         raise HTTPException(404)
     filename = _safe_filename(row["titulo"], "apkg")
     return _force_download_response(row["anki_path"], filename, "application/octet-stream")
@@ -391,6 +492,15 @@ def health():
     }
 
 
+@app.get("/api/config")
+def public_config():
+    """Configuração operacional pública usada para manter o frontend consistente."""
+    return {
+        "max_upload_mb": settings.max_upload_mb,
+        "audio_extensions": sorted(SUPPORTED_AUDIO_EXTENSIONS),
+    }
+
+
 @app.get("/api/readiness")
 def readiness():
     """Readiness para o Render, sem revelar valores de credenciais."""
@@ -409,7 +519,10 @@ def readiness():
 
 
 @app.get("/api/aulas")
-def listar_aulas(limit: int = 20, offset: int = 0):
+def listar_aulas(
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+):
     """Lista aulas recentes, excluindo partes de sessao."""
     conn = get_conn()
     rows = conn.execute(
@@ -467,6 +580,29 @@ def get_aula(aula_id: int):
     }
 
 
+@app.get("/api/aulas/{aula_id}/status")
+def get_aula_status(aula_id: int):
+    """Payload enxuto para polling durante trabalhos longos."""
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            """SELECT id, titulo, status, progresso, erro
+               FROM aulas WHERE id=?""",
+            (aula_id,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(404)
+        return {
+            "id": row["id"],
+            "titulo": row["titulo"],
+            "status": row["status"],
+            "progresso": row["progresso"] or 0,
+            "erro": row["erro"],
+        }
+    finally:
+        conn.close()
+
+
 @app.post("/api/aulas/{aula_id}/reprocessar")
 def reprocessar_aula(aula_id: int):
     conn = get_conn()
@@ -476,8 +612,12 @@ def reprocessar_aula(aula_id: int):
         raise HTTPException(404)
     if row["status"] not in ("pronto", "erro"):
         return {"message": "Já em processamento", "status": row["status"]}
-    if not row["audio_path"] or not Path(row["audio_path"]).exists():
-        raise HTTPException(400, detail="Arquivo de áudio não encontrado. Não é possível reprocessar.")
+    possui_audio = bool(row["audio_path"] and Path(row["audio_path"]).exists())
+    if not possui_audio and not (row["transcricao"] or "").strip():
+        raise HTTPException(
+            400,
+            detail="Não há áudio nem transcrição salva para reprocessar.",
+        )
     conn = get_conn()
     conn.execute(
         "UPDATE aulas SET status='processando', erro=NULL, resumo=NULL, progresso=0 WHERE id=?",
@@ -500,7 +640,7 @@ def download_pdf(aula_id: int):
     conn = get_conn()
     row = conn.execute("SELECT titulo, pdf_path FROM aulas WHERE id = ?", (aula_id,)).fetchone()
     conn.close()
-    if not row or not row["pdf_path"]:
+    if not row or not row["pdf_path"] or not Path(row["pdf_path"]).is_file():
         raise HTTPException(404)
     filename = _safe_filename(row["titulo"], "pdf")
     return _force_download_response(row["pdf_path"], filename, "application/pdf")
@@ -511,7 +651,7 @@ def download_anki(aula_id: int):
     conn = get_conn()
     row = conn.execute("SELECT titulo, anki_path FROM aulas WHERE id = ?", (aula_id,)).fetchone()
     conn.close()
-    if not row or not row["anki_path"]:
+    if not row or not row["anki_path"] or not Path(row["anki_path"]).is_file():
         raise HTTPException(404)
     filename = _safe_filename(row["titulo"], "apkg")
     return _force_download_response(row["anki_path"], filename, "application/octet-stream")

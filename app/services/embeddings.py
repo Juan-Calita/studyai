@@ -25,7 +25,27 @@ def embed_one(texto: str) -> list[float]:
 
 
 def embed(textos: list[str]) -> list[list[float]]:
-    return [
-        _embed_one(texto, "title: none | text: ")
-        for texto in textos
+    """Gera um lote inteiro em uma chamada, reduzindo latência e overhead."""
+    if not textos:
+        return []
+    if not settings.gemini_api_key:
+        raise RuntimeError("GEMINI_API_KEY não configurada no ambiente do servidor.")
+
+    contents = [f"title: none | text: {texto}" for texto in textos]
+    with genai.Client(api_key=settings.gemini_api_key) as client:
+        result = client.models.embed_content(
+            model=settings.embedding_model,
+            contents=contents,
+            config=types.EmbedContentConfig(output_dimensionality=768),
+        )
+
+    embeddings = [
+        list(item.values)
+        for item in (result.embeddings or [])
+        if item.values
     ]
+    if len(embeddings) != len(textos):
+        raise RuntimeError(
+            f"O Gemini retornou {len(embeddings)} embeddings para {len(textos)} textos."
+        )
+    return embeddings
