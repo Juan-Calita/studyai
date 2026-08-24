@@ -1,5 +1,5 @@
 import json
-import numpy as np
+import math
 from app.database import get_conn
 from app.services.embeddings import embed_one
 
@@ -12,15 +12,16 @@ def buscar_similares(contexto: str, k: int = 5) -> list[dict]:
     if not rows:
         return []
 
-    emb_query = np.array(embed_one(contexto))
-    norm_q = np.linalg.norm(emb_query)
+    emb_query = embed_one(contexto)
+    norm_q = math.sqrt(sum(valor * valor for valor in emb_query))
 
     resultados = []
     for row in rows:
-        emb_r = np.array(json.loads(row["embedding"]))
-        norm_r = np.linalg.norm(emb_r)
-        if norm_q > 0 and norm_r > 0:
-            sim = float(np.dot(emb_query, emb_r) / (norm_q * norm_r))
+        emb_r = json.loads(row["embedding"])
+        norm_r = math.sqrt(sum(valor * valor for valor in emb_r))
+        if norm_q > 0 and norm_r > 0 and len(emb_query) == len(emb_r):
+            produto = sum(a * b for a, b in zip(emb_query, emb_r))
+            sim = float(produto / (norm_q * norm_r))
         else:
             sim = 0.0
         resultados.append({

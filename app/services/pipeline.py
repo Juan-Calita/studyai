@@ -1,6 +1,5 @@
-"""Pipeline com etapas paralelas e otimizacao para partes de sessao."""
-import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
+"""Pipeline com etapas paralelas e retomada segura após reinícios."""
+from concurrent.futures import ThreadPoolExecutor
 from app.database import get_conn
 from app.services import transcription, llm, pdf_generator, anki_export
 
@@ -50,17 +49,21 @@ def processar_aula(aula_id: int, cached_aula_id: int = None):
         # ====================================================
         # ETAPA 1: TRANSCRICAO (usa cache se disponivel)
         # ====================================================
-        if cached_aula_id:
+        texto_bruto = (row["transcricao"] or "").strip()
+        if texto_bruto:
+            print(f"[Pipeline] Aula {aula_id}: retomando a partir da transcrição salva")
+            _update_status(conn, aula_id, status="estruturando", progresso=42)
+        elif cached_aula_id:
             print(f"[Pipeline] Aula {aula_id}: usando transcricao em cache da aula {cached_aula_id}")
             cached_row = conn.execute("SELECT transcricao FROM aulas WHERE id=?", (cached_aula_id,)).fetchone()
             texto_bruto = cached_row["transcricao"] if cached_row else None
 
-        if not cached_aula_id or not texto_bruto:
+        if not texto_bruto:
             print(f"[Pipeline] Aula {aula_id}: transcrevendo...")
             _update_status(conn, aula_id, status="transcrevendo", progresso=10)
             texto_bruto = transcription.transcrever(row["audio_path"])
         else:
-            _update_status(conn, aula_id, status="transcrevendo", progresso=40)
+            _update_status(conn, aula_id, status="estruturando", progresso=40)
 
         if not texto_bruto or len(texto_bruto.strip()) < 50:
             raise RuntimeError("Transcricao vazia. Audio pode estar corrompido.")
@@ -151,6 +154,9 @@ def processar_aula(aula_id: int, cached_aula_id: int = None):
                 "resposta": resumo[:300] if resumo else "Veja a transcricao da aula."
             }]
 
+        # Torna retomadas e reprocessamentos idempotentes mesmo se o processo
+        # anterior caiu depois de inserir os cards, mas antes do status final.
+        conn.execute("DELETE FROM flashcards WHERE aula_id=?", (aula_id,))
         for c in flashcards:
             conn.execute(
                 "INSERT INTO flashcards (aula_id, pergunta, resposta) VALUES (?, ?, ?)",
@@ -220,8 +226,8 @@ def processar_aula(aula_id: int, cached_aula_id: int = None):
             if row_err:
                 sessao_id_on_error = row_err["sessao_id"]
             conn.execute(
-                "UPDATE aulas SET status='erro', erro=? WHERE id=?",
-                (str(e)[:500], aula_id)
+                "UPDATE aulas SET status='erro', progresso=0, erro=? WHERE id=?",
+                (str(e)[:1000], aula_id)
             )
             conn.commit()
         except Exception:
@@ -242,7 +248,7 @@ def processar_aula(aula_id: int, cached_aula_id: int = None):
 def _verificar_sessao(conn, sessao_id: int):
     """Checa se todas as partes da sessao estao prontas e dispara compilacao."""
     sessao = conn.execute("SELECT * FROM sessoes WHERE id=?", (sessao_id,)).fetchone()
-    if not sessao or sessao["status"] not in ("processando", "aguardando"):
+    if not sessao or sessao["status"] == "pronto":
         return
 
     total = sessao["total_partes"]
@@ -251,10 +257,16 @@ def _verificar_sessao(conn, sessao_id: int):
         (sessao_id,)
     ).fetchone()[0]
 
+    conn.execute(
+        "UPDATE sessoes SET partes_prontas=?, status='processando', erro=NULL WHERE id=?",
+        (prontas, sessao_id),
+    )
+    conn.commit()
+
     print(f"[Pipeline] Sessao {sessao_id}: {prontas}/{total} partes prontas")
 
     if prontas >= total:
         print(f"[Pipeline] Sessao {sessao_id}: todas as partes prontas, compilando...")
-        from app.services.compilar_sessao import compilar_sessao
-        t = threading.Thread(target=compilar_sessao, args=(sessao_id,), daemon=True)
-        t.start()
+        from app.jobs import submit_sessao
+
+        submit_sessao(sessao_id)

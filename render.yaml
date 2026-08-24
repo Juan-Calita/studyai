@@ -4,6 +4,7 @@ services:
     runtime: python
     buildCommand: pip install -r requirements.txt
     startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/readiness
     disk:
       name: studyai-data
       mountPath: /opt/render/project/src/data
@@ -13,5 +14,17 @@ services:
         sync: false
       - key: OPENAI_API_KEY
         sync: false
+      - key: OPENAI_TRANSCRIPTION_MODEL
+        value: gpt-transcribe
+      - key: GEMINI_MODEL
+        value: gemini-2.5-flash
+      - key: GEMINI_FALLBACK_MODEL
+        value: gemini-2.5-pro
+      - key: EMBEDDING_MODEL
+        value: gemini-embedding-2
+      - key: MAX_UPLOAD_MB
+        value: 500
+      - key: JOB_WORKERS
+        value: 2
       - key: PYTHON_VERSION
         value: 3.11.9

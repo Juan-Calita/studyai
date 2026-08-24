@@ -2,12 +2,9 @@
 import json
 import re
 import time
-import google.generativeai as genai
-from google.api_core import exceptions
+from google import genai
+from google.genai import errors, types
 from app.config import settings
-
-genai.configure(api_key=settings.gemini_api_key)
-_model = genai.GenerativeModel("gemini-2.5-flash")
 
 
 # ============================================================
@@ -81,32 +78,54 @@ def _extrair_cards_robustamente(texto: str) -> list:
     return cards
 
 
-def _call_with_retry(prompt, retries=3, max_tokens=None, timeout=180):
+def _call_with_retry(
+    prompt,
+    retries=3,
+    max_tokens=None,
+    timeout=180,
+    json_output=False,
+):
+    if not settings.gemini_api_key:
+        raise RuntimeError("GEMINI_API_KEY não configurada no ambiente do servidor.")
+
     last_err = None
-    config = {"max_output_tokens": max_tokens} if max_tokens else {}
     for attempt in range(retries + 1):
         try:
-            return _model.generate_content(
-                prompt,
-                generation_config=genai.types.GenerationConfig(**config) if config else None,
-                request_options={"timeout": timeout},
+            config = types.GenerateContentConfig(
+                max_output_tokens=max_tokens,
+                response_mime_type="application/json" if json_output else None,
             )
-        except exceptions.ResourceExhausted as e:
+            with genai.Client(
+                api_key=settings.gemini_api_key,
+                http_options=types.HttpOptions(timeout=timeout * 1000),
+            ) as client:
+                return client.models.generate_content(
+                    model=settings.gemini_model,
+                    contents=prompt,
+                    config=config,
+                )
+        except errors.APIError as e:
             last_err = e
-            wait = min(20 * (attempt + 1), 60)
+            code = getattr(e, "code", 0)
+            if code == 429:
+                wait = min(15 * (attempt + 1), 45)
+                label = "quota esgotada"
+            elif code == 408 or code >= 500:
+                wait = min(5 * (attempt + 1), 20)
+                label = f"erro temporário {code}"
+            else:
+                raise
             if attempt < retries:
-                print(f"[LLM] Quota exhausted (tentativa {attempt+1}), aguardando {wait}s...")
+                print(f"[LLM] {label} (tentativa {attempt + 1}), aguardando {wait}s...")
                 time.sleep(wait)
-        except exceptions.DeadlineExceeded as e:
-            last_err = e
-            if attempt < retries:
-                print(f"[LLM] Timeout na tentativa {attempt+1}, retentando...")
-                time.sleep(5)
         except Exception as e:
             last_err = e
             if attempt < retries:
                 wait = 5 * (attempt + 1)
-                print(f"[LLM] Erro tentativa {attempt+1}: {type(e).__name__}, aguardando {wait}s...")
+                print(
+                    f"[LLM] Erro tentativa {attempt + 1}: {type(e).__name__}, "
+                    f"aguardando {wait}s..."
+                )
                 time.sleep(wait)
     raise last_err
 
@@ -142,7 +161,7 @@ JSON de saida (comece com {{ e termine com }}, nada antes nem depois):
 Transcricao:
 {trecho}"""
 
-    resp = _call_with_retry(prompt, max_tokens=4096, timeout=120)
+    resp = _call_with_retry(prompt, max_tokens=4096, timeout=120, json_output=True)
     data = _parse_json(resp.text)
 
     if not isinstance(data, dict):
@@ -269,7 +288,12 @@ Regras de formatacao:
 CONTEUDO DA AULA:
 {trecho}"""
 
-    resp = _call_with_retry(prompt, max_tokens=max_tokens, timeout=150)
+    resp = _call_with_retry(
+        prompt,
+        max_tokens=max_tokens,
+        timeout=150,
+        json_output=True,
+    )
     cards = _extrair_cards_robustamente(resp.text or "")
     print(f"[Flashcards] Extraidos: {len(cards)} cards")
 
@@ -298,7 +322,12 @@ Apenas o JSON. Sem texto antes nem depois.
 Aula:
 {transcricao_bruta[:15000]}"""
 
-    resp = _call_with_retry(prompt, max_tokens=6000, timeout=120)
+    resp = _call_with_retry(
+        prompt,
+        max_tokens=6000,
+        timeout=120,
+        json_output=True,
+    )
     return _extrair_cards_robustamente(resp.text or "")
 
 

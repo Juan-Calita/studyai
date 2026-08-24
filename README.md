@@ -1,55 +1,78 @@
-# StudyAI Cloud ☁️
+# StudyAI
 
-Pipeline de aulas 100% na nuvem, sem GPU, sem seu PC ligado.
+Aplicação FastAPI que transforma gravações de aulas em transcrição, resumo,
+guia de estudos, flashcards, PDF e deck Anki.
 
-Stack: Gemini (transcrição + LLM + embeddings) + FastAPI + SQLite
+## Arquitetura
 
-## Deploy no Render (grátis)
+- **Hospedagem:** Render Web Service com disco persistente.
+- **Transcrição:** OpenAI Whisper API, com Gemini como fallback.
+- **Conteúdo didático:** Gemini 2.5 Flash.
+- **Persistência:** SQLite em `./data`.
+- **Jobs:** fila interna limitada, com retomada automática após reinícios.
 
-### Passo 1 — Criar conta no GitHub
-Acesse https://github.com e crie uma conta (se já tiver, pule).
+> Este backend não deve ser implantado como Vercel Function. Ele recebe arquivos
+> grandes, executa trabalhos longos e grava dados em disco, características de
+> um serviço persistente como o Render.
 
-### Passo 2 — Criar repositório
-1. Clique no botão **"+"** → **"New repository"**
-2. Nome: `studyai`
-3. Marque **"Private"**
-4. Clique **"Create repository"**
+## Deploy no Render
 
-### Passo 3 — Upload dos arquivos
-Na página do repo que acabou de criar:
-1. Clique em **"uploading an existing file"**
-2. Arraste TODOS os arquivos desta pasta (NÃO o zip, os arquivos soltos)
-3. Clique **"Commit changes"**
+1. Crie um **Blueprint** no Render apontando para este repositório. O arquivo
+   `render.yaml` configura build, start command, disco e health check.
+2. Cadastre as variáveis secretas solicitadas:
 
-### Passo 4 — Criar conta no Render
-Acesse https://render.com e faça login com sua conta GitHub.
+   - `GEMINI_API_KEY` — obrigatória para resumo, flashcards e fallback.
+   - `OPENAI_API_KEY` — recomendada para a transcrição principal.
 
-### Passo 5 — Criar o serviço
-1. No dashboard do Render, clique **"New +"** → **"Web Service"**
-2. Conecte seu repositório `studyai`
-3. Configure:
-   - **Name:** studyai
-   - **Runtime:** Python 3
-   - **Build Command:** `pip install -r requirements.txt`
-   - **Start Command:** `uvicorn app.main:app --host 0.0.0.0 --port $PORT`
-4. Em **"Environment Variables"**, adicione:
-   - Key: `GEMINI_API_KEY` → Value: sua chave do Gemini
-5. Clique **"Create Web Service"**
+3. Use uma instância compatível com disco persistente. O serviço grava banco,
+   uploads e exportações em `/opt/render/project/src/data`.
+4. Depois do deploy, confira:
 
-### Passo 6 — Esperar o deploy (~3 min)
-Quando terminar, o Render vai te dar uma URL tipo:
-`https://studyai-xxxx.onrender.com`
+   - `GET /api/health` — processo, banco e jobs.
+   - `GET /api/readiness` — credenciais e diretório gravável.
 
-### Passo 7 — Popular questões
-No seu PC (PowerShell), rode:
-```
-pip install requests
-python seed_questoes.py https://studyai-xxxx.onrender.com
+## Desenvolvimento local
+
+Requer Python 3.11+.
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env
+uvicorn app.main:app --reload
 ```
 
-### Pronto!
-Acesse a URL do Render de qualquer lugar. Mande pra sua namorada e usem juntos.
+Acesse `http://localhost:8000`.
 
-## Notas
-- O plano grátis do Render "dorme" após 15min sem uso. A primeira visita demora ~30s pra acordar.
-- O SQLite reseta quando o Render re-deploya (questões importadas somem). Para uso sério, migre para PostgreSQL (Render oferece grátis também).
+## Confiabilidade do processamento
+
+- Aulas idênticas reutilizam a transcrição pelo hash SHA-256.
+- Reprocessamentos reutilizam a transcrição salva e não reenviam o áudio.
+- Arquivos acima de 24 MB são divididos automaticamente antes do Whisper.
+- Se a OpenAI falhar, o áudio é enviado ao Gemini.
+- Jobs duplicados são bloqueados no mesmo processo.
+- Jobs interrompidos por restart são reenfileirados no startup.
+- SQLite usa WAL e `busy_timeout` para sessões com partes paralelas.
+- O polling usa respostas leves e carrega textos/flashcards apenas na conclusão.
+- Respostas grandes da API e o frontend são comprimidos automaticamente com gzip.
+- Índices cobrem consultas de status, cache, sessões e limpeza periódica.
+- Embeddings em lote usam uma única chamada ao Gemini.
+- Partes inválidas ou duplicadas são rejeitadas antes da gravação do arquivo.
+- Erros dos dois provedores são preservados no campo `erro` da aula.
+
+## Limitações conhecidas
+
+A fila atual é interna ao processo e adequada para uma instância única. Para
+escala horizontal ou uso institucional intenso, migre os jobs para um worker
+durável, como Celery/Redis, e os arquivos para object storage.
+
+Ao trocar o modelo de embeddings, é necessário recalcular os embeddings já
+armazenados, pois espaços vetoriais de modelos diferentes não são compatíveis.
+
+## Testes
+
+```bash
+python -m compileall -q app
+python -m unittest discover -s tests -v
+```

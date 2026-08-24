@@ -1,287 +1,302 @@
-"""Transcricao em 3 camadas: faster-whisper local (<=90min) > OpenAI API (>90min) > Gemini (fallback)."""
+"""Transcrição resiliente: OpenAI Whisper API e Gemini como fallback."""
 import os
 import shutil
 import subprocess
 import tempfile
-import threading
 import time
 from pathlib import Path
 from typing import Optional
 
-import google.generativeai as genai
+from google import genai
+from google.genai import types
+
 from app.config import settings
 
-genai.configure(api_key=settings.gemini_api_key)
 
-MODEL_GEMINI = "gemini-2.5-flash"
-MODEL_GEMINI_FALLBACK = "gemini-2.5-pro"
 TIMEOUT_GEMINI = 300
-TIMEOUT_UPLOAD = 180
-TIMEOUT_COMPRESSAO = 90
+TIMEOUT_UPLOAD = 300
+TIMEOUT_FFMPEG = 600
 SKIP_COMPRESSION_BELOW_MB = 2.0
-SPEED_FACTOR = 1.7
+OPENAI_MAX_MB = 24.0
+OPENAI_CHUNK_SECONDS = 30 * 60
 
-OPENAI_MAX_MB = 24.0               # limite da API OpenAI Whisper (25MB com margem)
-
-
-# ============================================================
-# UTILS: FFMPEG
-# ============================================================
 
 def _achar_ffmpeg() -> Optional[str]:
     try:
         import imageio_ffmpeg
+
         return imageio_ffmpeg.get_ffmpeg_exe()
     except Exception:
-        pass
-    return shutil.which("ffmpeg")
+        return shutil.which("ffmpeg")
 
 
-# ============================================================
-# CAMADA 1: OPENAI WHISPER API
-# ============================================================
+def _preparar_chunks_openai(audio_path: str, tmpdir: str) -> list[str]:
+    """Converte arquivos grandes em trechos MP3 sempre abaixo do limite da API."""
+    size_mb = os.path.getsize(audio_path) / 1024 / 1024
+    if size_mb <= OPENAI_MAX_MB:
+        return [audio_path]
 
-def _comprimir_para_openai(audio_path: str, tmpdir: str) -> str:
-    """Comprime audio para caber no limite de 25MB da OpenAI API."""
+    ffmpeg_exe = _achar_ffmpeg()
+    if not ffmpeg_exe:
+        raise RuntimeError(
+            "O áudio excede 24 MB e o ffmpeg não está disponível para dividi-lo."
+        )
+
+    output_pattern = str(Path(tmpdir) / "chunk_%03d.mp3")
+    cmd = [
+        ffmpeg_exe,
+        "-y",
+        "-loglevel",
+        "error",
+        "-i",
+        audio_path,
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-c:a",
+        "libmp3lame",
+        "-b:a",
+        "32k",
+        "-f",
+        "segment",
+        "-segment_time",
+        str(OPENAI_CHUNK_SECONDS),
+        "-reset_timestamps",
+        "1",
+        output_pattern,
+    ]
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=TIMEOUT_FFMPEG,
+    )
+    chunks = sorted(str(p) for p in Path(tmpdir).glob("chunk_*.mp3"))
+    if proc.returncode != 0 or not chunks:
+        detalhe = (proc.stderr or "falha desconhecida")[-300:]
+        raise RuntimeError(f"Não foi possível preparar o áudio: {detalhe}")
+
+    oversized = [p for p in chunks if os.path.getsize(p) / 1024 / 1024 > OPENAI_MAX_MB]
+    if oversized:
+        raise RuntimeError("Um trecho de áudio permaneceu acima de 24 MB após a conversão.")
+    return chunks
+
+
+def _transcrever_openai(audio_path: str) -> str:
+    """Transcreve pela OpenAI, dividindo automaticamente aulas longas."""
+    from openai import DefaultHttpxClient, OpenAI
+
+    client = OpenAI(
+        api_key=settings.openai_api_key,
+        timeout=180,
+        max_retries=2,
+        http_client=DefaultHttpxClient(trust_env=False),
+    )
+    size_mb = os.path.getsize(audio_path) / 1024 / 1024
+    print(f"[OpenAI] Arquivo {size_mb:.1f}MB")
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="studyai_openai_") as tmpdir:
+            chunks = _preparar_chunks_openai(audio_path, tmpdir)
+            textos = []
+            for indice, chunk in enumerate(chunks, start=1):
+                print(f"[OpenAI] Transcrevendo trecho {indice}/{len(chunks)}...")
+                result = None
+                ultimo_erro = None
+                modelos = dict.fromkeys(
+                    (settings.openai_transcription_model, "whisper-1")
+                )
+                for model_name in modelos:
+                    try:
+                        with open(chunk, "rb") as arquivo:
+                            parametros = {
+                                "model": model_name,
+                                "file": arquivo,
+                                "prompt": (
+                                    "Aula acadêmica em português brasileiro com terminologia "
+                                    "técnica, medicamentos, doses, siglas e valores numéricos."
+                                ),
+                                "response_format": "text",
+                            }
+                            if model_name == "whisper-1":
+                                parametros.update(language="pt", temperature=0)
+                            else:
+                                parametros.update(languages=["pt"])
+                            result = client.audio.transcriptions.create(**parametros)
+                        break
+                    except Exception as exc:
+                        ultimo_erro = exc
+                        print(f"[OpenAI] {model_name} falhou: {exc}")
+                if result is None:
+                    raise RuntimeError(
+                        f"Todos os modelos OpenAI falharam no trecho {indice}: {ultimo_erro}"
+                    )
+                texto = (result or "").strip()
+                if texto:
+                    textos.append(texto)
+    finally:
+        client.close()
+
+    return "\n\n".join(textos).strip()
+
+
+def _compactar_para_gemini(audio_path: str, output_dir: str) -> str:
+    """Reduz apenas o tamanho do upload, sem acelerar ou deformar a fala."""
+    size_mb = os.path.getsize(audio_path) / 1024 / 1024
+    if size_mb < SKIP_COMPRESSION_BELOW_MB:
+        return audio_path
+
     ffmpeg_exe = _achar_ffmpeg()
     if not ffmpeg_exe:
         return audio_path
 
-    output_path = str(Path(tmpdir) / "openai_compressed.mp3")
+    output_path = str(Path(output_dir) / "gemini_audio.opus")
     cmd = [
-        ffmpeg_exe, "-y", "-loglevel", "error",
-        "-i", audio_path,
-        "-vn", "-ac", "1", "-ar", "16000",
-        "-c:a", "libmp3lame", "-b:a", "32k",
+        ffmpeg_exe,
+        "-y",
+        "-loglevel",
+        "error",
+        "-i",
+        audio_path,
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-c:a",
+        "libopus",
+        "-b:a",
+        "24k",
+        "-application",
+        "voip",
+        "-vbr",
+        "on",
         output_path,
     ]
     try:
-        subprocess.run(cmd, capture_output=True, timeout=180, check=True)
-        if os.path.exists(output_path):
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=TIMEOUT_FFMPEG,
+        )
+        if proc.returncode == 0 and os.path.getsize(output_path) > 1000:
             return output_path
-    except Exception as e:
-        print(f"[OpenAI] Compressao falhou: {e}, usando original")
+        print(f"[Gemini] Compactação ignorada: {(proc.stderr or '')[-200:]}")
+    except Exception as exc:
+        print(f"[Gemini] Compactação falhou: {exc}")
     return audio_path
 
 
-def _transcrever_openai(audio_path: str) -> str:
-    """Transcreve via OpenAI Whisper API."""
-    from openai import OpenAI
-
-    client = OpenAI(api_key=settings.openai_api_key)
-    size_mb = os.path.getsize(audio_path) / 1024 / 1024
-    print(f"[OpenAI] Arquivo {size_mb:.1f}MB")
-
-    arquivo_para_enviar = audio_path
-    tmpdir_obj = None
-
-    try:
-        if size_mb > OPENAI_MAX_MB:
-            print(f"[OpenAI] Arquivo > {OPENAI_MAX_MB}MB, comprimindo...")
-            tmpdir_obj = tempfile.mkdtemp(prefix="studyai_openai_")
-            arquivo_para_enviar = _comprimir_para_openai(audio_path, tmpdir_obj)
-            novo_mb = os.path.getsize(arquivo_para_enviar) / 1024 / 1024
-            print(f"[OpenAI] Comprimido: {size_mb:.1f}MB -> {novo_mb:.1f}MB")
-
-        print(f"[OpenAI] Enviando para Whisper API...")
-        t0 = time.time()
-        with open(arquivo_para_enviar, "rb") as f:
-            result = client.audio.transcriptions.create(
-                model="whisper-1",
-                file=f,
-                language="pt",
-                response_format="text",
-            )
-        texto = (result or "").strip()
-        print(f"[OpenAI] OK em {time.time()-t0:.1f}s, {len(texto)} chars")
-        return texto
-    finally:
-        if tmpdir_obj:
-            shutil.rmtree(tmpdir_obj, ignore_errors=True)
+def _state_name(audio_file) -> str:
+    state = getattr(audio_file, "state", None)
+    return getattr(state, "name", str(state or "")).upper().split(".")[-1]
 
 
-# ============================================================
-# CAMADA 2: GEMINI (FALLBACK)
-# ============================================================
-
-class _CompactResult:
-    def __init__(self):
-        self.done = False
-        self.path = None
-        self.elapsed = 0.0
-
-
-def _compactar_em_thread(ffmpeg_exe: str, input_path: str, output_dir: Path,
-                          result: _CompactResult):
-    t_start = time.time()
-    try:
-        output_path = str(output_dir / "compressed.opus")
-        cmd = [
-            ffmpeg_exe, "-y", "-loglevel", "error",
-            "-threads", "0", "-i", input_path,
-            "-vn", "-ac", "1", "-ar", "16000",
-            "-af", f"atempo={SPEED_FACTOR}",
-            "-c:a", "libopus", "-b:a", "24k",
-            "-application", "voip", "-vbr", "on",
-            output_path,
-        ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=TIMEOUT_COMPRESSAO)
-        if proc.returncode == 0 and os.path.exists(output_path) and os.path.getsize(output_path) > 1000:
-            result.path = output_path
-        else:
-            print(f"[Compactacao] Falhou: rc={proc.returncode}")
-    except subprocess.TimeoutExpired:
-        print(f"[Compactacao] Timeout apos {TIMEOUT_COMPRESSAO}s")
-    except Exception as e:
-        print(f"[Compactacao] Erro: {e}")
-    finally:
-        result.elapsed = time.time() - t_start
-        result.done = True
-
-
-def _aguardar_upload_pronto(audio_file, timeout=TIMEOUT_UPLOAD):
+def _aguardar_upload_pronto(client: genai.Client, audio_file):
     start = time.time()
-    last_log = 0
-    while audio_file.state.name == "PROCESSING":
+    while _state_name(audio_file) == "PROCESSING":
         elapsed = time.time() - start
-        if elapsed > timeout:
-            raise RuntimeError(f"Upload travou em PROCESSING apos {timeout}s.")
-        if int(elapsed) - last_log >= 5:
-            print(f"[Gemini] Aguardando upload processar... ({int(elapsed)}s)")
-            last_log = int(elapsed)
+        if elapsed > TIMEOUT_UPLOAD:
+            raise RuntimeError(f"O Gemini não processou o upload em {TIMEOUT_UPLOAD}s.")
         time.sleep(2)
-        audio_file = genai.get_file(audio_file.name)
-    if audio_file.state.name != "ACTIVE":
-        raise RuntimeError(f"Estado inesperado do upload: {audio_file.state.name}")
+        audio_file = client.files.get(name=audio_file.name)
+
+    state = _state_name(audio_file)
+    if state != "ACTIVE":
+        raise RuntimeError(f"Upload do Gemini terminou no estado {state or 'desconhecido'}.")
     return audio_file
 
 
 def _transcrever_gemini(audio_path: str) -> str:
-    """Transcreve via Gemini (fallback final). Comprime e faz upload em paralelo."""
-    size_mb = os.path.getsize(audio_path) / 1024 / 1024
-    print(f"[Gemini] === INICIO === arquivo {size_mb:.1f}MB")
+    """Transcreve pelo Gemini Files API usando o SDK atual."""
+    if not settings.gemini_api_key:
+        raise RuntimeError("GEMINI_API_KEY não configurada no ambiente do servidor.")
 
-    tmpdir_obj = None
-    compact_thread = None
-    compact_result = None
-    audio_file = None
-    upload_original_file = None
+    prompt = (
+        "Você é um transcritor especializado em aulas acadêmicas em português brasileiro. "
+        "Transcreva completamente este áudio, sem resumir. Retorne apenas a transcrição. "
+        "Use [inaudível] somente quando necessário, preserve termos técnicos, medicamentos, "
+        "doses, siglas e valores numéricos, e separe o texto em parágrafos curtos."
+    )
 
-    try:
-        ffmpeg_exe = _achar_ffmpeg() if size_mb >= SKIP_COMPRESSION_BELOW_MB else None
+    with tempfile.TemporaryDirectory(prefix="studyai_gemini_") as tmpdir:
+        arquivo_envio = _compactar_para_gemini(audio_path, tmpdir)
+        original_mb = os.path.getsize(audio_path) / 1024 / 1024
+        envio_mb = os.path.getsize(arquivo_envio) / 1024 / 1024
+        print(f"[Gemini] Upload {original_mb:.1f}MB -> {envio_mb:.1f}MB")
 
-        if ffmpeg_exe:
-            tmpdir_obj = tempfile.TemporaryDirectory(prefix="studyai_audio_")
-            compact_result = _CompactResult()
-            compact_thread = threading.Thread(
-                target=_compactar_em_thread,
-                args=(ffmpeg_exe, audio_path, Path(tmpdir_obj.name), compact_result),
-                daemon=True,
-            )
-            compact_thread.start()
-
-        if compact_thread:
-            print(f"[Gemini] Upload do original em paralelo com compactacao...")
-            upload_original_file = genai.upload_file(path=audio_path)
-            compact_thread.join(timeout=TIMEOUT_COMPRESSAO + 5)
-
-            if compact_result.done and compact_result.path:
-                novo_mb = os.path.getsize(compact_result.path) / 1024 / 1024
-                print(f"[Gemini] Compactacao OK: {size_mb:.1f}MB -> {novo_mb:.1f}MB")
-                try:
-                    genai.delete_file(upload_original_file.name)
-                    upload_original_file = None
-                except Exception:
-                    pass
-                audio_file = genai.upload_file(path=compact_result.path)
-            else:
-                print(f"[Gemini] Compactacao falhou/timeout, usando original ja em upload")
-                audio_file = upload_original_file
-                upload_original_file = None
-        else:
-            print(f"[Gemini] Upload direto de {size_mb:.1f}MB...")
-            audio_file = genai.upload_file(path=audio_path)
-
-        audio_file = _aguardar_upload_pronto(audio_file)
-        print(f"[Gemini] Upload pronto (ACTIVE)")
-
-        PROMPT = (
-            "Voce e um transcritor especializado em aulas academicas em portugues brasileiro. "
-            "Transcreva COMPLETAMENTE este audio, palavra por palavra, sem omitir nada. "
-            "REGRAS: 1. Retorne APENAS o texto transcrito. "
-            "2. Use [inaudivel] para trechos incompreensiveis. "
-            "3. Preserve termos tecnicos exatamente como pronunciados. "
-            "4. Separe em paragrafos curtos por mudanca de topico. "
-            "5. NAO resuma, transcreva absolutamente tudo."
-        )
-        GEN_CONFIG = {"temperature": 0.0, "max_output_tokens": 32000}
-
-        texto = ""
-        for model_name in (MODEL_GEMINI, MODEL_GEMINI_FALLBACK):
-            print(f"[Gemini] Tentando {model_name}...")
-            t_tr = time.time()
+        with genai.Client(
+            api_key=settings.gemini_api_key,
+            http_options=types.HttpOptions(timeout=TIMEOUT_GEMINI * 1000),
+        ) as client:
+            audio_file = None
             try:
-                model = genai.GenerativeModel(model_name)
-                resp = model.generate_content(
-                    [PROMPT, audio_file],
-                    request_options={"timeout": TIMEOUT_GEMINI},
-                    generation_config=GEN_CONFIG,
-                )
-                texto = (resp.text or "").strip()
-                print(f"[Gemini] {model_name} OK em {time.time()-t_tr:.1f}s, {len(texto)} chars")
-                if texto and len(texto) >= 30:
-                    break
-            except Exception as e:
-                print(f"[Gemini] {model_name} falhou: {type(e).__name__}: {e}")
+                audio_file = client.files.upload(file=arquivo_envio)
+                audio_file = _aguardar_upload_pronto(client, audio_file)
 
-        if not texto or len(texto) < 30:
-            raise RuntimeError(f"Transcricao Gemini vazia ({len(texto)} chars)")
-        return texto
+                ultimo_erro = None
+                for model_name in (settings.gemini_model, settings.gemini_fallback_model):
+                    try:
+                        print(f"[Gemini] Tentando {model_name}...")
+                        response = client.models.generate_content(
+                            model=model_name,
+                            contents=[prompt, audio_file],
+                            config=types.GenerateContentConfig(
+                                temperature=0,
+                                max_output_tokens=32000,
+                            ),
+                        )
+                        texto = (response.text or "").strip()
+                        if len(texto) >= 30:
+                            return texto
+                        ultimo_erro = RuntimeError(
+                            f"{model_name} retornou apenas {len(texto)} caracteres."
+                        )
+                    except Exception as exc:
+                        ultimo_erro = exc
+                        print(f"[Gemini] {model_name} falhou: {type(exc).__name__}: {exc}")
+                raise RuntimeError(f"Todos os modelos Gemini falharam: {ultimo_erro}")
+            finally:
+                if audio_file is not None and getattr(audio_file, "name", None):
+                    try:
+                        client.files.delete(name=audio_file.name)
+                    except Exception:
+                        pass
 
-    finally:
-        for f in (audio_file, upload_original_file):
-            if f is not None:
-                try:
-                    genai.delete_file(f.name)
-                except Exception:
-                    pass
-        if tmpdir_obj is not None:
-            try:
-                tmpdir_obj.cleanup()
-            except Exception:
-                pass
-
-
-# ============================================================
-# FUNCAO PRINCIPAL
-# ============================================================
 
 def transcrever(audio_path: str) -> str:
-    """Transcreve audio: OpenAI API (pago, rápido) > Gemini (fallback)."""
-    t_total = time.time()
-    size_mb = os.path.getsize(audio_path) / 1024 / 1024
-    print(f"[Transcricao] === INICIO === {size_mb:.1f}MB")
+    """Executa OpenAI primeiro e usa Gemini como fallback independente."""
+    if not audio_path or not Path(audio_path).is_file():
+        raise RuntimeError("Arquivo de áudio não encontrado no servidor.")
+    if not settings.openai_api_key and not settings.gemini_api_key:
+        raise RuntimeError(
+            "Nenhum provedor de transcrição está configurado. Defina OPENAI_API_KEY "
+            "ou GEMINI_API_KEY no Render."
+        )
 
-    # Camada 1: OpenAI Whisper API (pago, rapido, qualidade alta)
+    inicio = time.time()
+    erros = []
     if settings.openai_api_key:
         try:
             texto = _transcrever_openai(audio_path)
-            if texto and len(texto) >= 30:
-                print(f"[Transcricao] === OK (OpenAI) === {time.time()-t_total:.1f}s total")
+            if len(texto) >= 30:
+                print(f"[Transcrição] OpenAI OK em {time.time() - inicio:.1f}s")
                 return texto
-            print(f"[Transcricao] OpenAI retornou texto curto, tentando Gemini...")
-        except Exception as e:
-            print(f"[Transcricao] OpenAI falhou: {type(e).__name__}: {e}")
-    else:
-        print(f"[Transcricao] OPENAI_API_KEY nao configurada, usando Gemini")
+            erros.append(f"OpenAI retornou texto curto ({len(texto)} caracteres)")
+        except Exception as exc:
+            erros.append(f"OpenAI: {type(exc).__name__}: {exc}")
+            print(f"[Transcrição] OpenAI falhou: {exc}")
 
-    # Camada 2: Gemini (fallback sempre disponivel)
-    print(f"[Transcricao] Usando Gemini como fallback...")
-    try:
-        texto = _transcrever_gemini(audio_path)
-        print(f"[Transcricao] === OK (Gemini) === {time.time()-t_total:.1f}s total")
-        return texto
-    except Exception as e:
-        elapsed = time.time() - t_total
-        print(f"[Transcricao] === ERRO apos {elapsed:.1f}s === {type(e).__name__}: {e}")
-        raise
+    if settings.gemini_api_key:
+        try:
+            texto = _transcrever_gemini(audio_path)
+            print(f"[Transcrição] Gemini OK em {time.time() - inicio:.1f}s")
+            return texto
+        except Exception as exc:
+            erros.append(f"Gemini: {type(exc).__name__}: {exc}")
+
+    detalhe = " | ".join(erros) or "nenhum provedor disponível"
+    raise RuntimeError(f"Não foi possível transcrever o áudio. {detalhe}"[:1000])
