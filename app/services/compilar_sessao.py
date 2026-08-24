@@ -20,7 +20,7 @@ def compilar_sessao(sessao_id: int):
             return
 
         print(f"[Compilar] Sessao {sessao_id}: iniciando compilacao...")
-        _update_sessao(conn, sessao_id, status="compilando")
+        _update_sessao(conn, sessao_id, status="compilando", erro=None)
 
         partes = conn.execute(
             "SELECT * FROM aulas WHERE sessao_id=? ORDER BY numero_parte ASC",
@@ -29,6 +29,8 @@ def compilar_sessao(sessao_id: int):
 
         if not partes:
             raise RuntimeError("Nenhuma parte encontrada para compilar.")
+        if len(partes) < sessao["total_partes"] or any(p["status"] != "pronto" for p in partes):
+            raise RuntimeError("A sessão ainda possui partes pendentes ou com erro.")
 
         transcricoes = []
         for p in partes:
@@ -123,6 +125,8 @@ def compilar_sessao(sessao_id: int):
             flashcards = [{"pergunta": f"Qual o tema central de '{titulo}'?",
                            "resposta": resumo[:300] if resumo else "Veja a transcricao."}]
 
+        # Uma recompilação substitui a saída anterior em vez de duplicá-la.
+        conn.execute("DELETE FROM flashcards WHERE sessao_id=?", (sessao_id,))
         for c in flashcards:
             conn.execute(
                 "INSERT INTO flashcards (sessao_id, aula_id, pergunta, resposta) VALUES (?,NULL,?,?)",
@@ -169,7 +173,7 @@ def compilar_sessao(sessao_id: int):
             pdf_path = fut_pdf.result()
             anki_path = fut_anki.result()
 
-        _update_sessao(conn, sessao_id, status="pronto",
+        _update_sessao(conn, sessao_id, status="pronto", erro=None,
                        pdf_path=pdf_path, anki_path=anki_path)
         print(f"[Compilar] Sessao {sessao_id}: CONCLUIDA! ({len(flashcards)} flashcards)")
 
@@ -179,7 +183,7 @@ def compilar_sessao(sessao_id: int):
         try:
             conn.execute(
                 "UPDATE sessoes SET status='erro', erro=? WHERE id=?",
-                (str(e)[:500], sessao_id)
+                (str(e)[:1000], sessao_id)
             )
             conn.commit()
         except Exception:

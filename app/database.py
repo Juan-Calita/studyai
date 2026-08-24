@@ -5,13 +5,18 @@ DB = str(settings.db_path)
 
 
 def get_conn():
-    conn = sqlite3.connect(DB)
+    # Sessões podem processar várias partes em paralelo. O timeout e WAL evitam
+    # falhas transitórias de "database is locked" durante essas gravações.
+    conn = sqlite3.connect(DB, timeout=30)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=30000")
+    conn.execute("PRAGMA foreign_keys=ON")
     return conn
 
 
 def init_db():
     conn = get_conn()
+    conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript("""
         CREATE TABLE IF NOT EXISTS sessoes (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
